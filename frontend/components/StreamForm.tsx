@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   NATIVE_XLM,
   tokenContractId,
@@ -14,6 +14,12 @@ import type { StreamPolicyView } from "@/lib/stream-types";
 import { useLocale } from "@/lib/i18n/provider";
 import { parseTokenAmount } from "@/lib/i18n/amounts";
 import { durationSecondsFromDays } from "@/lib/duration";
+import {
+  clearStreamCreationDraft,
+  loadStreamCreationDraft,
+  saveStreamCreationDraft,
+  streamDraftStorageKey,
+} from "@/lib/stream-draft";
 import RecipientBookPicker from "@/components/RecipientBookPicker";
 import {
   durationSeconds,
@@ -29,6 +35,14 @@ import {
 
 /** Asset choices on the create form: native XLM, or a token contract id. */
 type AssetChoice = "native" | "contract";
+const DEFAULT_ARGS: StreamArgs = {
+  token: "",
+  recipient: "",
+  deposit: "1000000000",
+  days: "30",
+  cancelable: true,
+};
+const DRAFT_SAVE_DELAY_MS = 400;
 
 /**
  * Signer requirements of a contract address, read once per address: `null`
@@ -76,13 +90,7 @@ export default function StreamForm({
 }) {
   const [asset, setAsset] = useState<AssetChoice>("native");
   const [contractMeta, setContractMeta] = useState<AssetMeta | null>(null);
-  const [args, setArgs] = useState<StreamArgs>({
-    token: "",
-    recipient: "",
-    deposit: "1000000000",
-    days: "30",
-    cancelable: true,
-  });
+  const [args, setArgs] = useState<StreamArgs>(DEFAULT_ARGS);
   const [busy, setBusy] = useState(submitting);
   const [policy, setPolicy] = useState<StreamPolicyView | null>(null);
   // Per-field messages, shown at the field (and announced via role="alert").
@@ -90,8 +98,83 @@ export default function StreamForm({
   // render is unchanged. `formError` is only for rejections no field can fix.
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<StreamFormField, string>>>({});
   const [formError, setFormError] = useState<string | null>(null);
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [readySender, setReadySender] = useState<string | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressAutosave = useRef(false);
 
   const { t, locale, formatToken } = useLocale();
+
+  useEffect(() => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    suppressAutosave.current = true;
+    setArgs(DEFAULT_ARGS);
+    setAsset("native");
+    setDraftRestored(false);
+    setDraftDirty(false);
+
+    if (!sender) {
+      setReadySender("");
+      return;
+    }
+
+    const draft = loadStreamCreationDraft(sender);
+    if (draft) {
+      setAsset(draft.asset);
+      setArgs(draft.args);
+      setDraftRestored(true);
+    }
+    suppressAutosave.current = false;
+    setReadySender(sender);
+  }, [sender]);
+
+  useEffect(() => {
+    if (!sender || readySender !== sender || !draftDirty || suppressAutosave.current) {
+      return;
+    }
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      saveStreamCreationDraft(sender, asset, args);
+      saveTimer.current = null;
+    }, DRAFT_SAVE_DELAY_MS);
+    return () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    };
+  }, [sender, readySender, draftDirty, asset, args]);
+
+  useEffect(() => {
+    if (!sender || readySender !== sender) return;
+    const key = streamDraftStorageKey(sender);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== key) return;
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      if (event.newValue === null) {
+        suppressAutosave.current = true;
+        setArgs(DEFAULT_ARGS);
+        setAsset("native");
+        setDraftRestored(false);
+        setDraftDirty(false);
+        return;
+      }
+      const draft = loadStreamCreationDraft(sender);
+      if (!draft) {
+        suppressAutosave.current = true;
+        setDraftRestored(false);
+        setDraftDirty(false);
+        return;
+      }
+      suppressAutosave.current = false;
+      setAsset(draft.asset);
+      setArgs(draft.args);
+      setDraftRestored(true);
+      setDraftDirty(false);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [sender, readySender]);
 
   // Multisig detection (issue #50): explain signer requirements for a
   // contract sender or recipient. The streaming contract itself treats them
@@ -232,6 +315,8 @@ export default function StreamForm({
             ? (e.target as HTMLSelectElement).value === "yes"
             : e.target.value,
       };
+      suppressAutosave.current = false;
+      setDraftDirty(true);
       setArgs(next);
       setFormError(null);
       // A field already showing an error re-validates as it is fixed; a
@@ -246,6 +331,8 @@ export default function StreamForm({
   // multisig hints and submit confirmation apply as when it is typed.
   const selectRecipient = (recipient: string) => {
     const next: StreamArgs = { ...args, recipient };
+    suppressAutosave.current = false;
+    setDraftDirty(true);
     setArgs(next);
     setFormError(null);
     if (fieldErrors.recipient) {
@@ -282,6 +369,11 @@ export default function StreamForm({
         deposit: depositParse.value.toString(),
         token: asset === "native" ? NATIVE_XLM : args.token.trim(),
       });
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      if (sender) clearStreamCreationDraft(sender);
+      setDraftRestored(false);
+      setDraftDirty(false);
     } catch (err) {
       // A rejection after submit maps back to the field that can fix it; only
       // rejections no field can fix stay form-level.
@@ -309,6 +401,25 @@ export default function StreamForm({
     }
   }
 
+  const changeAsset = (value: string) => {
+    suppressAutosave.current = false;
+    setDraftDirty(true);
+    setAsset(value as AssetChoice);
+  };
+
+  const discardDraft = () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    if (sender) clearStreamCreationDraft(sender);
+    suppressAutosave.current = true;
+    setDraftRestored(false);
+    setDraftDirty(false);
+    setArgs(DEFAULT_ARGS);
+    setAsset("native");
+    setFieldErrors({});
+    setFormError(null);
+  };
+
   return (
     <form
       className="card"
@@ -318,6 +429,14 @@ export default function StreamForm({
       noValidate
     >
       <h2 id={`${formId}-heading`}>{t("form.heading")}</h2>
+      {draftRestored && (
+        <p className="muted" role="status">
+          {t("form.draftRestored")}{" "}
+          <button type="button" onClick={discardDraft} disabled={busy}>
+            {t("form.discardDraft")}
+          </button>
+        </p>
+      )}
 
       {/* Invisible form-level description for SR context */}
       <p id={formDescId} className="sr-only">
@@ -333,7 +452,7 @@ export default function StreamForm({
           <select
             id={assetId}
             value={asset}
-            onChange={(e) => setAsset(e.target.value as AssetChoice)}
+            onChange={(e) => changeAsset(e.target.value)}
             disabled={busy}
             required
           >
